@@ -1,10 +1,12 @@
 // lib/features/employee/salary/screens/employee_salary_screen.dart
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../models/employee_salary_slip_model.dart';
 import '../repositories/employee_salary_repository.dart';
+import '../utils/payslip_native_output.dart';
 import '../utils/payslip_viewer.dart';
 import '../utils/salary_theme.dart';
 import '../widgets/salary_history_card.dart';
@@ -160,7 +162,9 @@ class _EmployeeSalaryScreenState extends ConsumerState<EmployeeSalaryScreen> {
   }
 
   // -------------------------------------------------------------------------
-  // Download / print — opens the payslip page + print dialog (same as web)
+  // Download / print
+  //   web      : opens the payslip page + print dialog (unchanged)
+  //   Android  : system Print dialog / Save as PDF (no file:// link)
   // -------------------------------------------------------------------------
 
   Future<void> _downloadOrPrintHtml({
@@ -170,8 +174,8 @@ class _EmployeeSalaryScreenState extends ConsumerState<EmployeeSalaryScreen> {
     if (_busy) return;
     setState(() => _busy = true);
 
-    // Must run before the first `await` (web popup rule).
-    final viewer = createPayslipViewer();
+    // Web only: must run before the first `await` (web popup rule).
+    final viewer = kIsWeb ? createPayslipViewer() : null;
 
     try {
       final employeeId = await ref.read(currentEmployeeIdProvider.future);
@@ -180,12 +184,20 @@ class _EmployeeSalaryScreenState extends ConsumerState<EmployeeSalaryScreen> {
           .getSlipHtml(employeeId: employeeId, month: month, year: year);
 
       if (!mounted) {
-        viewer.cancel();
+        viewer?.cancel();
         return;
       }
-      await viewer.show(html, month: month, year: year);
+
+      if (viewer != null) {
+        await viewer.show(html, month: month, year: year); // web: unchanged
+      } else {
+        await PayslipNativeOutput.printOrSave(
+          html,
+          'payslip_${year}_${month.toString().padLeft(2, '0')}',
+        ); // Android / iOS
+      }
     } catch (e) {
-      viewer.cancel();
+      viewer?.cancel();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(_clean(e))),

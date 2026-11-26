@@ -1,15 +1,12 @@
 // lib/features/employee/salary/screens/employee_salary_slip_screen.dart
 
-import 'dart:io';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../models/employee_salary_breakdown_model.dart';
 import '../repositories/employee_salary_repository.dart';
+import '../utils/payslip_native_output.dart';
 import '../utils/salary_theme.dart';
 import '../widgets/salary_breakdown_cards.dart';
 
@@ -164,8 +161,8 @@ class _EmployeeSalarySlipScreenState
     }
   }
 
-  /// Writes the HTML to a temp file and opens it in the system browser,
-  /// where the user can print or save as PDF.
+  /// Android / iOS: opens the system Print dialog (Print or Save as PDF).
+  /// No file:// link any more (Android blocked it -> black screen).
   Future<void> _openHtml(String html, int month, int year) async {
     if (kIsWeb) {
       throw Exception(
@@ -173,17 +170,10 @@ class _EmployeeSalarySlipScreenState
       );
     }
 
-    final dir = await getTemporaryDirectory();
-    final file = File(
-      '${dir.path}/payslip_${year}_${month.toString().padLeft(2, '0')}.html',
+    await PayslipNativeOutput.printOrSave(
+      html,
+      'payslip_${year}_${month.toString().padLeft(2, '0')}',
     );
-    await file.writeAsString(html);
-
-    final uri = Uri.file(file.path);
-    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!ok) {
-      throw Exception('Could not open the payslip in a viewer.');
-    }
   }
 }
 
@@ -255,21 +245,21 @@ class _SlipHeaderCard extends StatelessWidget {
                 ),
                 child: busy
                     ? const SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
                     : const Text(
-                        'Download PDF / Print',
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: Colors.white,
-                        ),
-                      ),
+                  'Download PDF / Print',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white,
+                  ),
+                ),
               ),
               const SizedBox(width: 10),
               OutlinedButton(

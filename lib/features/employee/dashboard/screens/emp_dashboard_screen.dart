@@ -2,11 +2,15 @@
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import '../../../../core/storage/secure_storage.dart';
+import '../../attendance/models/attendance_day_model.dart';
+import '../../attendance/services/attendance_service.dart';
+import '../../attendance/utils/attendance_resolver.dart';
 import '../models/emp_dash_attendance_model.dart';
 import '../models/emp_dash_profile_model.dart';
 import '../models/emp_dash_shift_model.dart';
@@ -23,6 +27,7 @@ class _EmpDashCache {
   static EmpDashProfileModel? profile;
   static EmpDashShiftModel? shift;
   static List<EmpDashAttendanceRecord> attendance = [];
+  static Set<int> weeklyOffs = const {6, 7};
   static DateTime? loadedAt;
 
   static bool get hasData => profile != null && loadedAt != null;
@@ -31,6 +36,7 @@ class _EmpDashCache {
     profile = null;
     shift = null;
     attendance = [];
+    weeklyOffs = const {6, 7};
     loadedAt = null;
   }
 }
@@ -83,13 +89,20 @@ class EmpDashboardScreen extends StatefulWidget {
 class _EmpDashboardScreenState extends State<EmpDashboardScreen>
     with SingleTickerProviderStateMixin {
   final EmpDashService _service = EmpDashService();
+  final AttendanceService _attendanceService = AttendanceService();
 
   EmpDashProfileModel? _profile;
   EmpDashShiftModel? _shift;
   List<EmpDashAttendanceRecord> _attendance = [];
+  Set<int> _weeklyOffs = const {6, 7};
   bool _isLoading = true;
   String? _error;
   bool _isActionLoading = false;
+
+  /// true while the (slow) attendance request is still running on the
+  /// first load: the page is already open, only the attendance parts show
+  /// a placeholder.
+  bool _attendanceLoading = false;
 
   static const Color primary = Color(0xFFE96832);
   static const Color primaryTint = Color(0xFFFFEEE7);
@@ -121,6 +134,7 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       _profile = _EmpDashCache.profile;
       _shift = _EmpDashCache.shift;
       _attendance = _EmpDashCache.attendance;
+      _weeklyOffs = _EmpDashCache.weeklyOffs;
       _isLoading = false;
       _entranceController.forward(from: 0);
 
@@ -147,6 +161,9 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
   }
 
   Future<void> _loadDashboard({bool showSpinner = true}) async {
+    // A quiet refresh must not start while the first load is still running.
+    if (!showSpinner && (_isLoading || _attendanceLoading)) return;
+
     if (showSpinner) {
       setState(() {
         _isLoading = true;
@@ -154,29 +171,44 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       });
     }
 
+    // Full (first) load: open the page as soon as the fast requests are
+    // done and let the slow attendance request fill in afterwards.
+    final progressive = showSpinner;
     final now = DateTime.now();
 
     try {
-      // All three requests run at the same time.
-      // If we already know the employee id (cache), attendance does not
-      // have to wait for the profile.
-      final profileFuture = _service.getProfile();
+      // All requests start at the same time.
+      final profileFuture = _timed('profile', _service.getProfile());
 
       // The shift is OPTIONAL: some roles (for example an Accountant who
       // opens this from the admin dashboard) are not allowed to read it.
       // A missing shift must never block check-in / check-out.
-      final Future<EmpDashShiftModel?> shiftFuture = _service
-          .getMyShift()
-          .then<EmpDashShiftModel?>((s) => s)
-          .catchError((Object _) => null);
+      final Future<EmpDashShiftModel?> shiftFuture = _timed(
+        'shift',
+        _service
+            .getMyShift()
+            .then<EmpDashShiftModel?>((s) => s)
+            .catchError((Object _) => null),
+      );
 
-      final cachedId = _EmpDashCache.profile?.id;
+      // Employee id: from the cache, else from secure storage, so
+      // attendance does not have to wait for the profile.
+      String? employeeId = _EmpDashCache.profile?.id;
+      if (employeeId == null || employeeId.isEmpty) {
+        try {
+          employeeId = await SecureStorage.getEmployeeId();
+        } catch (_) {}
+      }
+
       final Future<List<EmpDashAttendanceRecord>> attendanceFuture =
-      (cachedId != null && cachedId.isNotEmpty)
-          ? _service.getAttendanceHistory(
-        employeeId: cachedId,
-        month: now.month,
-        year: now.year,
+      (employeeId != null && employeeId.isNotEmpty)
+          ? _timed(
+        'attendance',
+        _service.getAttendanceHistory(
+          employeeId: employeeId,
+          month: now.month,
+          year: now.year,
+        ),
       )
           : profileFuture.then(
             (p) => _service.getAttendanceHistory(
@@ -185,19 +217,51 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
           year: now.year,
         ),
       );
+      // If an earlier step fails first, this one must not report a second error.
+      attendanceFuture.ignore();
 
-      final results = await Future.wait<Object?>([
+      // Weekly-off days (same source as the Attendance Calendar).
+      // Never throws: falls back to Saturday + Sunday.
+      final Future<Set<int>> weeklyOffsFuture = _timed(
+        'weeklyOffs',
+        _attendanceService
+            .fetchWeeklyOffs()
+            .catchError((Object _) => <int>{6, 7}),
+      );
+
+      // ---- 1) the fast requests ----
+      final quick = await Future.wait<Object?>([
         profileFuture,
         shiftFuture,
-        attendanceFuture,
+        weeklyOffsFuture,
       ]);
 
-      final profile = results[0] as EmpDashProfileModel;
-      final shift = results[1] as EmpDashShiftModel?;
-      final attendance = results[2] as List<EmpDashAttendanceRecord>;
+      final profile = quick[0] as EmpDashProfileModel;
+      final shift = quick[1] as EmpDashShiftModel?;
+      final weeklyOffs = quick[2] as Set<int>;
 
       _EmpDashCache.profile = profile;
       _EmpDashCache.shift = shift;
+      _EmpDashCache.weeklyOffs = weeklyOffs;
+
+      if (!mounted) return;
+
+      if (progressive) {
+        // Page opens now (greeting, clock). Attendance parts show a placeholder.
+        setState(() {
+          _profile = profile;
+          _shift = shift;
+          _weeklyOffs = weeklyOffs;
+          _attendanceLoading = true;
+          _isLoading = false;
+          _error = null;
+        });
+        _entranceController.forward(from: 0);
+      }
+
+      // ---- 2) attendance (the slow one) ----
+      final attendance = await attendanceFuture;
+
       _EmpDashCache.attendance = attendance;
       _EmpDashCache.loadedAt = DateTime.now();
 
@@ -207,12 +271,14 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
         _profile = profile;
         _shift = shift;
         _attendance = attendance;
+        _weeklyOffs = weeklyOffs;
+        _attendanceLoading = false;
         _isLoading = false;
         _error = null;
       });
 
       _syncNotifications();
-      _entranceController.forward(from: 0);
+      if (!progressive) _entranceController.forward(from: 0);
     } catch (e) {
       if (!mounted) return;
 
@@ -220,9 +286,21 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       if (!showSpinner && _profile != null) return;
 
       setState(() {
+        _attendanceLoading = false;
         _error = _errorText(e);
         _isLoading = false;
       });
+    }
+  }
+
+  /// Debug only: prints how long each request took in the Run console
+  /// ("DASH profile: 850 ms") so the slow one is easy to find.
+  Future<T> _timed<T>(String name, Future<T> future) async {
+    final sw = Stopwatch()..start();
+    try {
+      return await future;
+    } finally {
+      if (kDebugMode) debugPrint('DASH $name: ${sw.elapsedMilliseconds} ms');
     }
   }
 
@@ -253,6 +331,104 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       return EmpDashAttendanceState.checkedIn;
     }
     return EmpDashAttendanceState.checkedOut;
+  }
+
+  // ============================================================
+  // MONTH SUMMARY  (same rules as the Attendance Calendar)
+  // ============================================================
+
+  /// The dashboard records converted to the calendar's day model, so the
+  /// calendar's own rules can be used (one source of truth).
+  List<AttendanceDayModel> _dayModels() {
+    String two(int n) => n.toString().padLeft(2, '0');
+
+    final list = <AttendanceDayModel>[];
+    for (final r in _attendance) {
+      final d = r.date?.toLocal();
+      if (d == null) continue;
+
+      list.add(
+        AttendanceDayModel(
+          id: '',
+          date: '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)}',
+          status: r.status,
+          isLate: r.isLate,
+          lateByMinutes: r.lateByMinutes,
+          totalWorkSeconds: (r.totalHours * 3600).round(),
+          punches: [
+            for (final p in r.punches)
+              AttendancePunch(
+                type: p.type,
+                time: p.time,
+                withinRadius: p.isWithinRadius,
+              ),
+          ],
+        ),
+      );
+    }
+    return list;
+  }
+
+  /// cards : numbers shown in the 4 cards = the calendar chips
+  ///         (Present includes Late + Half Day, Absent includes days
+  ///         with no record).
+  /// chart : the WHOLE month. Every day of the month is counted once
+  ///         (present-only / late / half / absent / leave / off / no record).
+  ({
+  EmpDashAttendanceSummary cards,
+  EmpDashAttendanceSummary chart,
+  int monthDays,
+  int offDays,
+  int pendingDays,
+  })
+  _summaries() {
+    final now = DateTime.now();
+    final monthDays = DateTime(now.year, now.month + 1, 0).day;
+
+    final days = resolveMonth(
+      month: now.month,
+      year: now.year,
+      records: _dayModels(),
+      weeklyOffs: _weeklyOffs,
+    );
+    final s = summarize(days);
+    final half = days.where((d) => d.isHalfDay).length;
+
+    final cards = EmpDashAttendanceSummary(
+      presentDays: s.present,
+      lateArrivals: s.late,
+      halfDays: half,
+      absences: s.absent,
+      onLeaveDays: s.onLeave,
+      totalRecords: _attendance.length,
+    );
+
+    var presentOnly = s.present - s.late - half;
+    if (presentOnly < 0) presentOnly = 0;
+
+    final offDays = s.weekOff + s.holiday;
+
+    // days with no status yet (today / future) = what is left of the month
+    var pending = monthDays -
+        (presentOnly + s.late + half + s.absent + s.onLeave + offDays);
+    if (pending < 0) pending = 0;
+
+    final chart = EmpDashAttendanceSummary(
+      presentDays: presentOnly,
+      lateArrivals: s.late,
+      halfDays: half,
+      absences: s.absent,
+      onLeaveDays: s.onLeave,
+      totalRecords: monthDays,
+    );
+
+    return (
+    cards: cards,
+    chart: chart,
+    monthDays: monthDays,
+    offDays: offDays,
+    pendingDays: pending,
+    );
   }
 
   // ============================================================
@@ -698,29 +874,57 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
 
     if (_error != null) return _buildErrorState();
 
-    final summary = EmpDashAttendanceSummary.fromRecords(_attendance);
     final screenWidth = MediaQuery.sizeOf(context).width;
     final mobile = screenWidth < _mobileBreakpoint;
-
-    final attendanceCard = EmpDashAttendanceCard(
-      key: const ValueKey('emp-attendance-card'),
-      state: _attendanceState,
-      todayRecord: _todayRecord,
-      shift: _shift,
-      isActionLoading: _isActionLoading,
-      onCheckIn: _handleCheckIn,
-      onCheckOut: _handleCheckOut,
-    );
-
-    final onLeaveDays = _attendance
-        .where((r) => r.isOnLeave && r.checkInTime == null)
-        .length;
-
-    final chart = EmpDashBreakdownChart(
-      summary: summary,
-      onLeaveDays: onLeaveDays,
-    );
     final gap = SizedBox(height: mobile ? 14 : 20);
+
+    final List<Widget> sections;
+
+    if (_attendanceLoading) {
+      // Attendance is still loading: page is open, these parts wait.
+      sections = [
+        _staggeredIn(0, _buildHeaderInfo(mobile)),
+        gap,
+        // Check-in / check-out buttons stay hidden until attendance is
+        // loaded, so nobody can tap "Check In" by mistake.
+        _ShimmerBox(height: 150, width: double.infinity),
+        gap,
+        _buildSummarySkeleton(mobile),
+        gap,
+        _ShimmerBox(height: 250, width: double.infinity),
+      ];
+    } else {
+      // Same rules as the Attendance Calendar -> same numbers on both screens.
+      final summaries = _summaries();
+
+      final attendanceCard = EmpDashAttendanceCard(
+        key: const ValueKey('emp-attendance-card'),
+        state: _attendanceState,
+        todayRecord: _todayRecord,
+        shift: _shift,
+        isActionLoading: _isActionLoading,
+        onCheckIn: _handleCheckIn,
+        onCheckOut: _handleCheckOut,
+      );
+
+      final chart = EmpDashBreakdownChart(
+        summary: summaries.chart,
+        onLeaveDays: summaries.chart.onLeaveDays,
+        monthDays: summaries.monthDays,
+        offDays: summaries.offDays,
+        pendingDays: summaries.pendingDays,
+      );
+
+      sections = [
+        _staggeredIn(0, _buildHeaderInfo(mobile)),
+        gap,
+        _staggeredIn(1, attendanceCard),
+        gap,
+        _buildSummaryGrid(summaries.cards, mobile, 2),
+        gap,
+        _staggeredIn(6, chart),
+      ];
+    }
 
     return RefreshIndicator(
       key: const ValueKey('content'),
@@ -734,16 +938,30 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
           mobile ? 14 : 22,
           32,
         ),
-        children: [
-          _staggeredIn(0, _buildHeaderInfo(mobile)),
-          gap,
-          _staggeredIn(1, attendanceCard),
-          gap,
-          _buildSummaryGrid(summary, mobile, 2),
-          gap,
-          _staggeredIn(6, chart),
-        ],
+        children: sections,
       ),
+    );
+  }
+
+  /// 4 empty grey cards (same widths as the real ones).
+  Widget _buildSummarySkeleton(bool mobile) {
+    final spacing = mobile ? 10.0 : 16.0;
+
+    return LayoutBuilder(
+      builder: (context, c) {
+        final columns = c.maxWidth >= 640 ? 4 : 2;
+        final itemWidth =
+        ((c.maxWidth - spacing * (columns - 1)) / columns).floorToDouble();
+
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: [
+            for (var i = 0; i < 4; i++)
+              _ShimmerBox(height: 106, width: itemWidth),
+          ],
+        );
+      },
     );
   }
 
@@ -843,24 +1061,28 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       ),
     ];
 
-    final screenWidth = MediaQuery.sizeOf(context).width;
-    final columns = screenWidth >= 700 ? 4 : 2;
     final spacing = mobile ? 10.0 : 16.0;
 
-    final availableWidth = screenWidth - (mobile ? 28 : 44);
-    final itemWidth =
-    ((availableWidth - spacing * (columns - 1)) / columns).floorToDouble();
+    // Uses the width that is REALLY free (sidebar open, hidden or phone),
+    // not the whole screen width -> 4 cards in one row on web, 2 x 2 on phone.
+    return LayoutBuilder(
+      builder: (context, c) {
+        final columns = c.maxWidth >= 640 ? 4 : 2;
+        final itemWidth =
+        ((c.maxWidth - spacing * (columns - 1)) / columns).floorToDouble();
 
-    return Wrap(
-      spacing: spacing,
-      runSpacing: spacing,
-      children: [
-        for (var i = 0; i < cards.length; i++)
-          SizedBox(
-            width: itemWidth,
-            child: _staggeredIn(startIndex + i, cards[i]),
-          ),
-      ],
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: [
+            for (var i = 0; i < cards.length; i++)
+              SizedBox(
+                width: itemWidth,
+                child: _staggeredIn(startIndex + i, cards[i]),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -943,6 +1165,28 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
         );
       },
       child: child,
+    );
+  }
+}
+
+// =================================================================
+// SKELETON BOX (shown while attendance is loading)
+// =================================================================
+
+class _ShimmerBox extends StatelessWidget {
+  final double height;
+  final double width;
+  const _ShimmerBox({required this.height, required this.width});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: height,
+      width: width,
+      decoration: BoxDecoration(
+        color: Colors.grey.shade200,
+        borderRadius: BorderRadius.circular(12),
+      ),
     );
   }
 }

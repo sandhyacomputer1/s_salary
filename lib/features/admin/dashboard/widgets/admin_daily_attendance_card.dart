@@ -760,7 +760,7 @@ class _AdminDailyAttendanceCardState extends State<AdminDailyAttendanceCard> {
                   children: [
                     Text(
                       e.name,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: AdminEmpColors.text),
                     ),
