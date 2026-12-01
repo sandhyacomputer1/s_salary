@@ -69,6 +69,9 @@ class EmpDashboardScreen extends StatefulWidget {
 
   /// Number shown on the shell's bell badge.
   static final ValueNotifier<int> notificationCount = ValueNotifier<int>(0);
+
+  /// Company name shown in the phone top bar (set when the profile loads).
+  static final ValueNotifier<String> companyName = ValueNotifier<String>('');
   static List<_NotifItem> _notifItems = [];
 
   /// Call from the shell's bell: opens the notification panel.
@@ -80,6 +83,7 @@ class EmpDashboardScreen extends StatefulWidget {
     _EmpDashCache.clear();
     _notifItems = [];
     notificationCount.value = 0;
+    companyName.value = '';
   }
 
   @override
@@ -243,6 +247,7 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       _EmpDashCache.profile = profile;
       _EmpDashCache.shift = shift;
       _EmpDashCache.weeklyOffs = weeklyOffs;
+      EmpDashboardScreen.companyName.value = '${profile.companyName}'.trim();
 
       if (!mounted) return;
 
@@ -1007,16 +1012,164 @@ class _EmpDashboardScreenState extends State<EmpDashboardScreen>
       ],
     );
 
-    if (mobile) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [titleBlock, const SizedBox(height: 12), clock],
-      );
-    }
+    // Phone: compact card (web / tablet keep the layout below).
+    if (mobile) return _buildMobileHeader(profile);
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [Expanded(child: titleBlock), const SizedBox(width: 12), clock],
+    );
+  }
+
+  /// Small status chip on the phone greeting card: today's check-in state.
+  ///   not checked in -> amber     checked in -> green + time
+  ///   checked out    -> blue      still loading -> grey box
+  Widget _buildTodayStatusPill() {
+    if (_attendanceLoading) {
+      return Container(
+        width: 72,
+        height: 22,
+        decoration: BoxDecoration(
+          color: Colors.grey.shade200,
+          borderRadius: BorderRadius.circular(20),
+        ),
+      );
+    }
+
+    Color fg;
+    Color bg;
+    String text;
+    Widget lead;
+
+    switch (_attendanceState) {
+      case EmpDashAttendanceState.notCheckedIn:
+        fg = const Color(0xFFB45309);
+        bg = const Color(0xFFFEF3C7);
+        text = 'Not checked in';
+        lead = Icon(Icons.schedule_rounded, size: 12, color: fg);
+        break;
+
+      case EmpDashAttendanceState.checkedIn:
+        fg = const Color(0xFF15803D);
+        bg = const Color(0xFFDCFCE7);
+        final t = _fmtTime(_todayRecord?.checkInTime);
+        text = t == null ? 'Checked in' : 'In $t';
+        lead = Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(color: fg, shape: BoxShape.circle),
+        );
+        break;
+
+      case EmpDashAttendanceState.checkedOut:
+        fg = const Color(0xFF1D4ED8);
+        bg = const Color(0xFFDBEAFE);
+        text = 'Checked out';
+        lead = Icon(Icons.check_rounded, size: 13, color: fg);
+        break;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          lead,
+          const SizedBox(width: 5),
+          Text(
+            text,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Phone greeting card: name + department, date and live time
+  /// below. The company name is in the top bar, so it is not repeated here.
+  Widget _buildMobileHeader(EmpDashProfileModel profile) {
+    final name = '${profile.displayName}'.trim();
+
+    final parts = <String>[];
+    final designation = '${profile.designation}'.trim();
+    final department = '${profile.department}'.trim();
+    if (designation.isNotEmpty) parts.add(designation);
+    if (department.isNotEmpty) parts.add(department);
+    final detail = parts.join('  •  ');
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '${_greeting()},',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: Colors.grey.shade600,
+                            ),
+                          ),
+                        ),
+                        _buildTodayStatusPill(),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        color: textDark,
+                      ),
+                    ),
+                    if (detail.isNotEmpty) ...[
+                      const SizedBox(height: 3),
+                      Text(
+                        detail,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: Colors.grey.shade600,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Divider(height: 1, color: border),
+          const SizedBox(height: 10),
+          const _LiveDateTimeChip(plain: true),
+        ],
+      ),
     );
   }
 
@@ -1431,7 +1584,10 @@ class _NotificationCard extends StatelessWidget {
 // =================================================================
 
 class _LiveDateTimeChip extends StatefulWidget {
-  const _LiveDateTimeChip();
+  /// plain = no border box (used inside the phone greeting card):
+  /// date on the left, live time on the right.
+  final bool plain;
+  const _LiveDateTimeChip({this.plain = false});
 
   @override
   State<_LiveDateTimeChip> createState() => _LiveDateTimeChipState();
@@ -1478,8 +1634,62 @@ class _LiveDateTimeChipState extends State<_LiveDateTimeChip> {
     return '${hour.toString().padLeft(2, '0')}:$minute:$second $period';
   }
 
+  Widget _timePill() {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFEEE7),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.access_time_rounded, size: 13, color: _primary),
+          const SizedBox(width: 5),
+          Text(
+            _timeText,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: _primary,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    const dateStyle = TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.w600,
+      color: Color(0xFF374151),
+    );
+
+    if (widget.plain) {
+      return Row(
+        children: [
+          const Icon(
+            Icons.calendar_today_outlined,
+            size: 15,
+            color: Color(0xFF6B7280),
+          ),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              _dateText,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: dateStyle,
+            ),
+          ),
+          _timePill(),
+        ],
+      );
+    }
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -1496,38 +1706,9 @@ class _LiveDateTimeChipState extends State<_LiveDateTimeChip> {
             color: Color(0xFF6B7280),
           ),
           const SizedBox(width: 7),
-          Text(
-            _dateText,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: Color(0xFF374151),
-            ),
-          ),
+          Text(_dateText, style: dateStyle),
           const SizedBox(width: 10),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFFFFEEE7),
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.access_time_rounded, size: 13, color: _primary),
-                const SizedBox(width: 5),
-                Text(
-                  _timeText,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: _primary,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-          ),
+          _timePill(),
         ],
       ),
     );

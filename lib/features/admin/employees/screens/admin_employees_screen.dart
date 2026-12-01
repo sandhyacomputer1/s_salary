@@ -46,6 +46,10 @@ class _AdminEmployeesScreenState extends State<AdminEmployeesScreen> {
 
   AdminEmployeeAccess get _access => widget.access;
 
+  /// Below this width the phone layout is used (header, buttons card and
+  /// one card per employee, all separate).
+  static const double _phoneBreakpoint = 700;
+
   int _tab = 0; // 0 = Active, 1 = Archive
   bool _loading = true;
   String? _error;
@@ -331,26 +335,42 @@ class _AdminEmployeesScreenState extends State<AdminEmployeesScreen> {
       );
     }
 
-    final body = Container(
-      color: AdminEmpColors.bg,
-      child: RefreshIndicator(
-        color: AdminEmpColors.primary,
-        onRefresh: () => _load(silent: true),
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(20),
-          children: [
-            AdminEmployeeTabBar(
-              selectedIndex: _tab,
-              activeCount: _active.length,
-              archiveCount: _archived.length,
-              onChanged: (i) => setState(() => _tab = i),
+    final body = LayoutBuilder(
+      builder: (context, c) {
+        final phone = c.maxWidth < _phoneBreakpoint;
+        final archived = _tab == 1;
+        final list = archived ? _archived : _active;
+
+        final tabBar = AdminEmployeeTabBar(
+          selectedIndex: _tab,
+          activeCount: _active.length,
+          archiveCount: _archived.length,
+          onChanged: (i) => setState(() => _tab = i),
+        );
+
+        return Container(
+          color: AdminEmpColors.bg,
+          child: RefreshIndicator(
+            color: AdminEmpColors.primary,
+            onRefresh: () => _load(silent: true),
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: EdgeInsets.all(phone ? 14 : 20),
+              children: phone
+                  ? [
+                tabBar,
+                const SizedBox(height: 18),
+                ..._phoneContent(archived, list),
+              ]
+                  : [
+                tabBar,
+                const SizedBox(height: 16),
+                _panel(),
+              ],
             ),
-            const SizedBox(height: 16),
-            _panel(),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
 
     if (widget.embedded) return body;
@@ -366,6 +386,331 @@ class _AdminEmployeesScreenState extends State<AdminEmployeesScreen> {
       body: body,
     );
   }
+
+  // ------------------------------------------------------------
+  // PHONE layout:  buttons card  /  one card per employee
+  // ------------------------------------------------------------
+
+  List<Widget> _phoneContent(bool archived, List<AdminEmployeeModel> list) {
+    final state = _stateOrNull(archived, list);
+
+    return [
+      if (!archived) ...[
+        _phoneActions(),
+        const SizedBox(height: 16),
+      ],
+      if (state != null)
+        Container(
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: AdminEmpColors.border),
+          ),
+          child: state,
+        )
+      else
+        for (final e in list) _phoneEmployeeCard(e, archived),
+    ];
+  }
+
+  /// Buttons in their own card.
+  /// PERMISSION: Add Employee and Bulk Import need create rights.
+  Widget _phoneActions() {
+    OutlinedButton outlined(String label, IconData icon, VoidCallback onTap) =>
+        OutlinedButton.icon(
+          onPressed: onTap,
+          icon: Icon(icon, size: 17),
+          label: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+          ),
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 44),
+            foregroundColor: AdminEmpColors.text,
+            side: const BorderSide(color: AdminEmpColors.border),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          ),
+        );
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AdminEmpColors.border),
+      ),
+      child: _access.canCreate
+          ? Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ElevatedButton.icon(
+            onPressed: _openAdd,
+            icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
+            label: const Text(
+              'Add Employee',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+            ),
+            style: ElevatedButton.styleFrom(
+              minimumSize: const Size(0, 48),
+              backgroundColor: AdminEmpColors.primary,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: outlined('Export CSV', Icons.file_download_outlined, _exportCsv),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: outlined('Bulk Import', Icons.upload_file_outlined, _openBulkImport),
+              ),
+            ],
+          ),
+        ],
+      )
+          : outlined('Export CSV', Icons.file_download_outlined, _exportCsv),
+    );
+  }
+
+  /// Indian grouping: 200000 -> ₹2,00,000
+  String _rupees(num value) {
+    final n = value.round();
+    final s = n.abs().toString();
+
+    String out;
+    if (s.length <= 3) {
+      out = s;
+    } else {
+      final last3 = s.substring(s.length - 3);
+      var rest = s.substring(0, s.length - 3);
+      final parts = <String>[];
+      while (rest.length > 2) {
+        parts.insert(0, rest.substring(rest.length - 2));
+        rest = rest.substring(0, rest.length - 2);
+      }
+      if (rest.isNotEmpty) parts.insert(0, rest);
+      out = '${parts.join(',')},$last3';
+    }
+    return '${n < 0 ? '-' : ''}₹$out';
+  }
+
+  /// One employee = one card. The name can use 2 lines (never cut with "...").
+  Widget _phoneEmployeeCard(AdminEmployeeModel e, bool archived) {
+    final dynamic salary = e.baseSalary;
+    final showSalary = _access.canSeeSalary && salary is num;
+
+    final info = <String>[];
+    if (e.employeeCode.trim().isNotEmpty) info.add(e.employeeCode.trim());
+    if (e.department.trim().isNotEmpty) info.add(e.department.trim());
+
+    final statusFg = archived ? const Color(0xFF6B7280) : AdminEmpColors.primary;
+    final statusBg = archived ? const Color(0xFFF1F2F4) : AdminEmpColors.primarySoft;
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AdminEmpColors.border),
+        boxShadow: const [
+          BoxShadow(color: Color(0x08000000), blurRadius: 8, offset: Offset(0, 2)),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // ---- top: avatar, name + code, menu ----
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CircleAvatar(
+                radius: 21,
+                backgroundColor: AdminEmpColors.primarySoft,
+                child: Text(
+                  e.initials,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: AdminEmpColors.primary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 1),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        e.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 15.5,
+                          fontWeight: FontWeight.w700,
+                          color: AdminEmpColors.text,
+                        ),
+                      ),
+                      if (info.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          info.join('  •  '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: AdminEmpColors.muted,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              _phoneMenu(e, archived),
+            ],
+          ),
+
+          const SizedBox(height: 10),
+          const Divider(height: 1, color: Color(0xFFEDEFF3)),
+          const SizedBox(height: 10),
+
+          // ---- bottom: status + salary ----
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: statusBg,
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(color: statusFg, shape: BoxShape.circle),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        archived ? 'archived' : 'active',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: statusFg,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Spacer(),
+                if (showSalary) ...[
+                  const Text(
+                    'Salary  ',
+                    style: TextStyle(fontSize: 12, color: AdminEmpColors.muted),
+                  ),
+                  Text(
+                    _rupees(salary),
+                    style: const TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w800,
+                      color: AdminEmpColors.text,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Three-dot menu (opens next to the dots).
+  /// PERMISSION: items only appear for roles that may use them.
+  Widget _phoneMenu(AdminEmployeeModel e, bool archived) {
+    PopupMenuItem<String> item(String value, IconData icon, String label,
+        {bool danger = false}) {
+      final color = danger ? AdminEmpColors.danger : AdminEmpColors.text;
+      return PopupMenuItem<String>(
+        value: value,
+        height: 46,
+        child: Row(
+          children: [
+            Icon(icon, size: 19, color: color),
+            const SizedBox(width: 14),
+            Text(
+              label,
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: color),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return PopupMenuButton<String>(
+      padding: const EdgeInsets.all(8),
+      constraints: const BoxConstraints(),
+      icon: const Icon(Icons.more_vert, size: 21, color: AdminEmpColors.muted),
+      color: Colors.white,
+      elevation: 6,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      offset: const Offset(0, 36),
+      onSelected: (v) {
+        switch (v) {
+          case 'profile':
+            _openProfile(e);
+            break;
+          case 'access':
+            _openAccess(e);
+            break;
+          case 'salary':
+            _openSalary(e);
+            break;
+          case 'archive':
+            _archive(e);
+            break;
+          case 'restore':
+            _restore(e);
+            break;
+          case 'delete':
+            _deleteForever(e);
+            break;
+        }
+      },
+      itemBuilder: (_) => [
+        item('profile', Icons.person_outline_rounded, 'View profile'),
+        if (!archived && _access.canEdit)
+          item('access', Icons.lock_outline_rounded, 'Access & credentials'),
+        if (!archived && _access.canManageSalary)
+          item('salary', Icons.currency_rupee_rounded, 'Set salary'),
+        if (archived && _access.canDelete)
+          item('restore', Icons.restore_rounded, 'Restore'),
+        if (_access.canDelete) const PopupMenuDivider(height: 1),
+        if (!archived && _access.canDelete)
+          item('archive', Icons.delete_outline_rounded, 'Archive', danger: true),
+        if (archived && _access.canDelete)
+          item('delete', Icons.delete_forever_outlined, 'Delete permanently',
+              danger: true),
+      ],
+    );
+  }
+
+  // ------------------------------------------------------------
+  // WEB / TABLET layout (unchanged)
+  // ------------------------------------------------------------
 
   Widget _panel() {
     final archived = _tab == 1;
@@ -512,7 +857,8 @@ class _AdminEmployeesScreenState extends State<AdminEmployeesScreen> {
     );
   }
 
-  Widget _panelBody(bool archived, List<AdminEmployeeModel> list) {
+  /// Loading / error / empty block. null = there is a list to show.
+  Widget? _stateOrNull(bool archived, List<AdminEmployeeModel> list) {
     if (_loading) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 60),
@@ -548,6 +894,13 @@ class _AdminEmployeesScreenState extends State<AdminEmployeesScreen> {
         ),
       );
     }
+
+    return null;
+  }
+
+  Widget _panelBody(bool archived, List<AdminEmployeeModel> list) {
+    final state = _stateOrNull(archived, list);
+    if (state != null) return state;
 
     return LayoutBuilder(
       builder: (context, c) {

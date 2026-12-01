@@ -203,6 +203,60 @@ class _EmpDashboardShellState extends State<EmpDashboardShell> {
   }
 
   // ==========================================================
+  // PHONE TOP BAR TITLE
+  //   Dashboard page : logo + COMPANY NAME (from the profile)
+  //   other pages    : the page name
+  // ==========================================================
+
+  Widget _buildMobileTitle() {
+    if (_selectedIndex == 0) {
+      return ValueListenableBuilder<String>(
+        valueListenable: EmpDashboardScreen.companyName,
+        builder: (context, name, _) {
+          return Text(
+            name.isEmpty ? 'Dashboard' : name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: textDark,
+              fontWeight: FontWeight.w800,
+              fontSize: 17,
+            ),
+          );
+        },
+      );
+    }
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 220),
+      transitionBuilder: (child, animation) => FadeTransition(
+        opacity: animation,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 0.4),
+            end: Offset.zero,
+          ).animate(animation),
+          child: child,
+        ),
+      ),
+      child: Align(
+        key: ValueKey<int>(_selectedIndex),
+        alignment: Alignment.centerLeft,
+        child: Text(
+          _navItems[_selectedIndex].label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: textDark,
+            fontWeight: FontWeight.w700,
+            fontSize: 17,
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ==========================================================
   // BUILD
   // ==========================================================
 
@@ -242,29 +296,12 @@ class _EmpDashboardShellState extends State<EmpDashboardShell> {
             backgroundColor: Colors.white,
             surfaceTintColor: Colors.white,
             elevation: 0,
+            scrolledUnderElevation: 0,
+            centerTitle: false,
+            titleSpacing: 0,
             iconTheme: const IconThemeData(color: textDark),
-            title: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 220),
-              transitionBuilder: (child, animation) => FadeTransition(
-                opacity: animation,
-                child: SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(0, 0.4),
-                    end: Offset.zero,
-                  ).animate(animation),
-                  child: child,
-                ),
-              ),
-              child: Text(
-                _navItems[_selectedIndex].label,
-                key: ValueKey<int>(_selectedIndex),
-                style: const TextStyle(
-                  color: textDark,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 17,
-                ),
-              ),
-            ),
+            shape: const Border(bottom: BorderSide(color: border)),
+            title: _buildMobileTitle(),
             actions: [
               _buildBellButton(),
               const SizedBox(width: 4),
